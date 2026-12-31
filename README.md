@@ -10,6 +10,7 @@ revision is pinned in one place.
 
 1. Change `rev` in `Cargo.toml` and `TOKSCALE_CORE` in `src/report.rs`.
 2. Run `cargo test`.
-3. In each app, run `cargo update -p usage-core`, its tests, and compare totals with the previous build.
+3. Push the commit. In each app, set it as `rev` of the `usage-core` dependency, run the app's tests, and compare totals
+   with the previous build.
 
 Lock files keep `flate2` at 1.1.9, the version upstream tokscale locks.
