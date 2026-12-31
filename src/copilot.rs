@@ -180,7 +180,7 @@ fn session_files(home: &Path) -> Vec<PathBuf> {
 }
 
 /// Rename when the fields kept from a session file change.
-const CACHE_FILE: &str = "copilot-requests-v1.json";
+const CACHE_FILE: &str = "copilot-requests-v2.json";
 
 /// What a session file held when it was last read.
 #[derive(Serialize, Deserialize)]
@@ -326,6 +326,21 @@ fn read_requests(path: &Path) -> io::Result<Vec<Value>> {
                     .unwrap_or_default();
             }
             continue;
+        }
+        // As in tokscale: an append to the list at `i` first drops everything from `i`
+        // on, so that later updates by position reach the right request. It can omit v.
+        if record["kind"].as_u64() == Some(2) && record["k"] == serde_json::json!(["requests"]) {
+            if let Some(start) = record.get("i") {
+                match start.as_u64().and_then(|i| usize::try_from(i).ok()) {
+                    Some(start)
+                        if start <= requests.len()
+                            && record.get("v").is_none_or(Value::is_array) =>
+                    {
+                        requests.truncate(start)
+                    }
+                    _ => continue,
+                }
+            }
         }
         let value = record.get_mut("v").map(Value::take);
         let (Some(mut value), Some(path)) = (value, record["k"].as_array()) else {
@@ -703,4 +718,33 @@ fn provider_hint(model: &str) -> &'static str {
         .into_iter()
         .find_map(|(provider, matched)| matched.then_some(provider))
         .unwrap_or("github-copilot")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cut_list_keeps_later_updates_on_the_right_request() {
+        let mut journal = tempfile::Builder::new()
+            .suffix(".jsonl")
+            .tempfile()
+            .unwrap();
+        journal
+            .write_all(
+                br#"{"kind":2,"k":["requests"],"v":[{"timestamp":1},{"timestamp":2},{"timestamp":3}]}
+{"kind":2,"k":["requests"],"i":1}
+{"kind":2,"k":["requests"],"v":[{"timestamp":4}]}
+{"kind":2,"k":["requests"],"i":9,"v":[{"timestamp":5}]}
+{"kind":1,"k":["requests",1,"promptTokens"],"v":7}
+"#,
+            )
+            .unwrap();
+        let requests = read_requests(journal.path()).unwrap();
+        let kept: Vec<_> = requests
+            .iter()
+            .map(|r| (r["timestamp"].as_i64(), r["promptTokens"].as_i64()))
+            .collect();
+        assert_eq!(kept, [(Some(1), None), (Some(4), Some(7))]);
+    }
 }
