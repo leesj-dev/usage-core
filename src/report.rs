@@ -170,7 +170,7 @@ pub async fn scan(options: &Options, engine: &'static str) -> Result<Report, Str
             parsed.extend(scan.await.map_err(|error| error.to_string())??);
         }
         let home = options.home.as_deref().map(Path::new);
-        rules::apply_with_logs(&mut parsed, || rules::claude_fast_requests(home));
+        rules::apply_with_logs(&mut parsed, || rules::claude_requests(home));
         // Synthetic may discover clients implicitly.
         parsed.retain(|m| {
             !(options.without_copilot && m.client == ClientId::Copilot.as_str())

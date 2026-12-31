@@ -1,116 +1,106 @@
-//! Published rates that the pinned tokscale-core does not apply. This file, `events.rs` and `report.rs`
-//! are kept byte-identical in Chronicles and CrossBar, so both apps count and price the same way.
+//! Published rates that the pinned tokscale-core does not apply. `prices.rs` holds the models whose price
+//! changed over time; this file holds the modifiers of a single request.
 //!
-//! Costs a provider recorded itself are never changed. Sources, read 2026-11-24:
-//! - <https://developers.openai.com/api/docs/pricing>: Fast is 2.5x for GPT-5.5 and 2x for the rest;
-//!   Ultrafast is 6x for GPT-6 Astra and GPT-6.1 Sol, and for GPT-6.2 Astra and Sol 3x through
-//!   February 28, 2027 (Pacific) and 6x after. The long-context rates scale with them.
+//! Costs a provider recorded itself are never changed, and a price in `custom-pricing.json` stands over
+//! the dated tables. Sources, read 2027-01-01:
+//! - <https://developers.openai.com/api/docs/pricing>: Fast is 2.5x for GPT-5.5 and 2x for the rest; Flex
+//!   is half on the models that have it; Ultrafast is 6x for GPT-6 Astra and GPT-6.1 Sol, and for GPT-6.2
+//!   Astra and Sol 3x through February 28, 2027 (Pacific) and 6x after.
 //! - <https://help.openai.com/en/articles/20001106-codex-rate-card>: Codex auto-review is free when signed
 //!   in with ChatGPT. Announced October 6, 2026; logs do not say how the user signed in, and no model or
 //!   API price is published for it. Earlier requests keep tokscale's own partial estimate.
-//! - <https://platform.claude.com/docs/en/build-with-claude/fast-mode>: Claude fast mode, which prompt
-//!   caching multipliers apply on top of. Opus 4.6 and 4.7 had it at $30/$150, six times their list price.
-//! - <https://api-docs.deepseek.com/quick_start/pricing> and <https://api-docs.deepseek.com/updates/>,
-//!   read 2026-11-25: DeepSeek's own API costs half outside 01:00-04:00 and 06:00-10:00 UTC, Monday to
-//!   Friday, and all day on Chinese public holidays, since August 16, 2026 at 16:00 UTC. LiteLLM lists
-//!   only the peak rate and models.dev's API only the off-peak one.
-//! - <https://github.com/NateScarlet/holiday-cn> (MIT), which transcribes the State Council's notices:
-//!   the holidays.
+//! - <https://platform.claude.com/docs/en/build-with-claude/fast-mode> and its archived copies: Claude fast
+//!   mode, which prompt caching multipliers apply on top of. Opus 4.6 and 4.7 had it at six times their
+//!   list price. At Opus 4.6's launch, requests over 200K input tokens cost twice as much again (gone by
+//!   February 27, 2026) and Claude Code took half off through February 16 (Pacific).
+//! - <https://platform.claude.com/docs/en/about-claude/pricing>: US-only inference is 1.1x, and a web
+//!   search is $10 per thousand.
+//! - <https://aws.amazon.com/bedrock/pricing/>, <https://platform.minimax.io/docs/pricing/overview> and
+//!   <https://ai.google.dev/gemini-api/docs/pricing>: Priority and Flex on those hosts, where a log records
+//!   the tier.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use chrono::{Datelike, Timelike, Weekday};
 use memchr::memmem;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokscale_core::pricing::custom::CustomPricing;
 use tokscale_core::sessions::{CostSource, EstimateStatus};
 use tokscale_core::UnifiedMessage;
+
+use crate::prices;
 
 /// 2026-10-06T00:00:00Z. The announcement gives a date, not a time.
 const AUTO_REVIEW_FREE_SINCE: i64 = 1_791_244_800_000;
 /// 2027-03-01T00:00:00-08:00.
 const GPT_6_2_ULTRAFAST_PROMOTION_END: i64 = 1_803_888_000_000;
 
-/// 2026-08-16T16:00:00Z.
-const DEEPSEEK_PEAK_PRICING_SINCE: i64 = 1_786_896_000_000;
-/// The weekdays China has off from then through 2027, in holiday-cn's 2026 and 2027 data. A later
-/// year's holidays count as ordinary days until they are added.
-#[rustfmt::skip]
-const CHINESE_WEEKDAY_HOLIDAYS: [(i32, u32, u32); 24] = [
-    (2026, 9, 25), (2026, 10, 1), (2026, 10, 2), (2026, 10, 5), (2026, 10, 6), (2026, 10, 7),
-    (2027, 1, 1), (2027, 2, 5), (2027, 2, 8), (2027, 2, 9), (2027, 2, 10), (2027, 2, 11),
-    (2027, 2, 12), (2027, 4, 5), (2027, 5, 3), (2027, 5, 4), (2027, 5, 5), (2027, 6, 9),
-    (2027, 9, 15), (2027, 10, 1), (2027, 10, 4), (2027, 10, 5), (2027, 10, 6), (2027, 10, 7),
-];
+/// 2026-02-17T00:00:00-08:00.
+const CLAUDE_CODE_FAST_DISCOUNT_END: i64 = 1_771_315_200_000;
+/// 2026-02-27T00:00:00Z.
+const OPUS_4_6_FAST_LONG_END: i64 = 1_772_150_400_000;
+const WEB_SEARCH_DOLLARS: f64 = 0.01;
 
-/// Dollars per million input, cache-read and output tokens at peak; off-peak is half of each.
-fn deepseek_peak_rates(model: &str) -> Option<[f64; 3]> {
-    match model {
-        "deepseek-flash" | "deepseek-v4-flash" | "deepseek-v4-flash-vision-exp" => {
-            Some([0.30, 0.006, 1.20])
-        }
-        "deepseek-v4-pro" => Some([1.32, 0.044, 3.96]),
-        _ => None,
+/// The multiple of the Standard rate that a request's processing tier costs.
+fn tier_factor(provider: &str, model: &str, tier: &str, timestamp: i64) -> f64 {
+    if matches!(provider, "openai" | "openai-codex") {
+        return match tier {
+            "priority" | "fast" if model == "gpt-5.5" => 2.5,
+            "priority" | "fast" => 2.0,
+            "flex"
+                if matches!(
+                    model,
+                    "gpt-6-astra"
+                        | "gpt-6.1-sol"
+                        | "gpt-6.1-terra"
+                        | "gpt-6-luna"
+                        | "gpt-6-sol"
+                        | "gpt-5.6-sol"
+                        | "gpt-5.6-terra"
+                        | "gpt-5.6-luna"
+                        | "gpt-5.5"
+                        | "gpt-5.5-pro"
+                        | "gpt-5.4"
+                        | "gpt-5.4-pro"
+                        | "gpt-5.4-mini"
+                        | "gpt-5.4-nano"
+                        | "gpt-5.2"
+                        | "gpt-5.1"
+                ) =>
+            {
+                0.5
+            }
+            "ultrafast" if matches!(model, "gpt-6-astra" | "gpt-6.1-sol") => 6.0,
+            "ultrafast" if matches!(model, "gpt-6.2-astra" | "gpt-6.2-sol") => {
+                if timestamp < GPT_6_2_ULTRAFAST_PROMOTION_END {
+                    3.0
+                } else {
+                    6.0
+                }
+            }
+            _ => 1.0,
+        };
     }
-}
-
-fn deepseek_peak_hour(timestamp: i64) -> bool {
-    chrono::DateTime::from_timestamp_millis(timestamp).is_some_and(|time| {
-        matches!(time.hour(), 1..=3 | 6..=9)
-            && !matches!(time.weekday(), Weekday::Sat | Weekday::Sun)
-            // Both windows fall on the same date in China (UTC+8).
-            && !CHINESE_WEEKDAY_HOLIDAYS.contains(&(time.year(), time.month(), time.day()))
-    })
-}
-
-/// What to multiply tokscale's cost by for the hour of the request. Its price sources hold either the
-/// peak or the off-peak rate, so the factor depends on which one the cost was made from. A cost that
-/// matches neither is left as it is.
-fn deepseek_factor(message: &UnifiedMessage) -> f64 {
-    if message.timestamp < DEEPSEEK_PEAK_PRICING_SINCE
-        || !matches!(
-            &*message.provider_id,
-            "deepseek" | "deepseek-account" | "deepseek-official"
-        )
-    {
-        return 1.0;
-    }
-    let Some([input, cache_read, output]) = deepseek_peak_rates(&message.model_id) else {
+    let (priority, flex) = if provider.contains("bedrock") {
+        (1.75, 0.5)
+    } else if provider.contains("minimax") {
+        (1.5, 1.0)
+    } else if provider == "google" {
+        (1.8, 0.5)
+    } else {
         return 1.0;
     };
-    let tokens = &message.tokens;
-    let at_peak = (tokens.input as f64 * input
-        + tokens.cache_read as f64 * cache_read
-        + (tokens.output + tokens.reasoning) as f64 * output)
-        / 1e6;
-    let is = |cost: f64| (message.cost - cost).abs() <= cost * 1e-6;
-    match deepseek_peak_hour(message.timestamp) {
-        false if is(at_peak) => 0.5,
-        true if is(at_peak / 2.0) => 2.0,
-        _ => 1.0,
-    }
-}
-
-/// tokscale reports any priority or fast request at 2x and any other tier at 1x.
-fn openai_factor(model: &str, tier: &str, timestamp: i64) -> f64 {
-    match (tier, model) {
-        ("priority" | "fast", "gpt-5.5") => 2.5 / 2.0,
-        ("ultrafast", "gpt-6-astra" | "gpt-6.1-sol") => 6.0,
-        ("ultrafast", "gpt-6.2-astra" | "gpt-6.2-sol") => {
-            if timestamp < GPT_6_2_ULTRAFAST_PROMOTION_END {
-                3.0
-            } else {
-                6.0
-            }
-        }
+    match tier {
+        "priority" => priority,
+        "flex" | "batch" => flex,
         _ => 1.0,
     }
 }
 
 fn claude_fast_factor(model: &str) -> Option<f64> {
-    match model {
+    match prices::claude_model(model) {
         "claude-fable-5-2" | "claude-mythos-5-2" | "claude-opus-5-6" | "claude-opus-5-5"
         | "claude-opus-5" | "claude-opus-4-8" => Some(2.0),
         "claude-opus-4-7" | "claude-opus-4-6" => Some(6.0),
@@ -118,26 +108,42 @@ fn claude_fast_factor(model: &str) -> Option<f64> {
     }
 }
 
+/// What a Claude Code log records about a request that changes its price and tokscale does not read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Modifiers {
+    pub fast: bool,
+    pub us_only: bool,
+    pub web_searches: u32,
+}
+
 /// A scan can include clients implicitly. Check the actual rows before walking Claude's
-/// project directory, even when the fast-mode cache is warm.
+/// project directory, even when the cache is warm.
 pub(crate) fn apply_with_logs(
     messages: &mut [UnifiedMessage],
-    load: impl FnOnce() -> HashSet<String>,
+    load: impl FnOnce() -> HashMap<String, Modifiers>,
 ) {
-    let fast = if messages
+    let requests = if messages
         .iter()
         .any(|m| &*m.client == "claude" && m.dedup_key.is_some())
     {
         load()
     } else {
-        HashSet::new()
+        HashMap::new()
     };
-    apply(messages, &fast);
+    apply(messages, &requests);
 }
 
-/// Applies the rules to messages tokscale has already priced. `fast` holds the dedup keys of Claude Code's
-/// fast-mode requests, from [`claude_fast_requests`].
-pub fn apply(messages: &mut [UnifiedMessage], fast: &HashSet<String>) {
+/// Applies the rules to messages tokscale has already priced. `requests` holds Claude Code's modified
+/// requests by dedup key, from [`claude_requests`].
+pub fn apply(messages: &mut [UnifiedMessage], requests: &HashMap<String, Modifiers>) {
+    apply_over(messages, requests, &CustomPricing::load_from_default_path());
+}
+
+fn apply_over(
+    messages: &mut [UnifiedMessage],
+    requests: &HashMap<String, Modifiers>,
+    custom: &CustomPricing,
+) {
     for message in messages {
         if message.cost_source == CostSource::ProviderReported
             || message.model_attribution_conflicted
@@ -153,35 +159,88 @@ pub fn apply(messages: &mut [UnifiedMessage], fast: &HashSet<String>) {
             message.estimate_status = EstimateStatus::CurrentEstimate;
             continue;
         }
-        if !matches!(
-            message.estimate_status,
-            EstimateStatus::CurrentEstimate | EstimateStatus::PartialEstimate
-        ) {
-            continue;
-        }
-        message.cost *= deepseek_factor(message);
-        if &*message.client == "codex" && &*message.provider_id == "openai" {
-            if let Some(tier) = &message.service_tier {
-                message.cost *= openai_factor(&message.model_id, tier, message.timestamp);
-            }
-        } else if &*message.client == "claude"
-            && message
+        apply_to(
+            message,
+            message
                 .dedup_key
                 .as_ref()
-                .is_some_and(|key| fast.contains(key))
-        {
-            match claude_fast_factor(&message.model_id) {
-                Some(factor) => message.cost *= factor,
-                // A fast request of a model without a published fast rate has no known price.
-                None => message.estimate_status = EstimateStatus::Unpriced,
-            }
-        }
+                .filter(|_| &*message.client == "claude")
+                .and_then(|key| requests.get(key))
+                .copied()
+                .unwrap_or_default(),
+            custom,
+        );
     }
 }
 
-/// The `message id:request id` of every Claude Code request that ran in fast mode. tokscale does not read the
-/// log's `speed` field, so this looks for it. A file is searched again only when it changed.
-pub fn claude_fast_requests(home: Option<&Path>) -> HashSet<String> {
+fn apply_to(message: &mut UnifiedMessage, modifiers: Modifiers, custom: &CustomPricing) {
+    let provider = message.provider_id.to_string();
+    let at = message.timestamp;
+    let model = message.model_id.to_string();
+    // A `-fast` model name is how some clients record OpenAI's Fast tier.
+    let (model, suffix) = match model.strip_suffix("-fast") {
+        Some(base) if matches!(provider.as_str(), "openai" | "openai-codex") => (base, true),
+        _ => (model.as_str(), false),
+    };
+    let tier = message.service_tier.as_deref().or(suffix.then_some("fast"));
+    let fast = modifiers.fast.then(|| claude_fast_factor(model));
+    let opus_4_6_launch = prices::claude_model(model) == "claude-opus-4-6";
+    // Fast mode has no long-context rate, except at Opus 4.6's launch.
+    let long = !modifiers.fast || (opus_4_6_launch && at < OPUS_4_6_FAST_LONG_END);
+    let single = message.message_count <= 1;
+
+    let dated = match custom.lookup_with_provider_key(&message.model_id, Some(&provider)) {
+        Some(_) => None,
+        None => prices::cost(&provider, model, at, &message.tokens, single, long),
+    };
+    let mut cost = match dated {
+        // A dated price is the Standard one, so the whole tier multiple applies.
+        Some(standard) => {
+            message.estimate_status = EstimateStatus::CurrentEstimate;
+            standard * tier.map_or(1.0, |tier| tier_factor(&provider, model, tier, at))
+        }
+        None => {
+            if !matches!(
+                message.estimate_status,
+                EstimateStatus::CurrentEstimate | EstimateStatus::PartialEstimate
+            ) {
+                return;
+            }
+            // tokscale already charged OpenAI's priority and fast requests twice the Standard rate.
+            let applied = match tier {
+                Some("priority" | "fast")
+                    if matches!(provider.as_str(), "openai" | "openai-codex") =>
+                {
+                    2.0
+                }
+                _ => 1.0,
+            };
+            message.cost
+                * tier.map_or(1.0, |tier| {
+                    tier_factor(&provider, model, tier, at) / applied
+                })
+        }
+    };
+    match fast {
+        Some(Some(factor)) => {
+            cost *= factor;
+            if opus_4_6_launch && at < CLAUDE_CODE_FAST_DISCOUNT_END {
+                cost *= 0.5;
+            }
+        }
+        // A fast request of a model without a published fast rate has no known price.
+        Some(None) => message.estimate_status = EstimateStatus::Unpriced,
+        None => {}
+    }
+    if modifiers.us_only {
+        cost *= 1.1;
+    }
+    message.cost = cost + f64::from(modifiers.web_searches) * WEB_SEARCH_DOLLARS;
+}
+
+/// The modified requests in Claude Code's logs, by `message id:request id`. tokscale reads none of these
+/// fields, so this looks for them. A file is searched again only when it changed.
+pub fn claude_requests(home: Option<&Path>) -> HashMap<String, Modifiers> {
     // As in tokscale, naming a home ignores the environment.
     let config = match home {
         Some(home) => Some(home.join(".claude")),
@@ -191,11 +250,11 @@ pub fn claude_fast_requests(home: Option<&Path>) -> HashSet<String> {
             .or_else(|| dirs::home_dir().map(|home| home.join(".claude"))),
     };
     let Some(root) = config.map(|config| config.join("projects")) else {
-        return HashSet::new();
+        return HashMap::new();
     };
     let mut files = Vec::new();
     collect_jsonl(&root, &mut files, &mut HashSet::new());
-    let path = tokscale_core::paths::get_cache_dir().join("claude-fast-requests.json");
+    let path = tokscale_core::paths::get_cache_dir().join("claude-request-modifiers.json");
     let known = std::fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -205,16 +264,16 @@ pub fn claude_fast_requests(home: Option<&Path>) -> HashSet<String> {
         // Without the cache the next call only searches again.
         let _ = save(&path, &found);
     }
-    found.into_values().flat_map(|file| file.keys).collect()
+    found.into_values().flat_map(|file| file.requests).collect()
 }
 
-/// What an unchanged file held (rename the cache file when `fast_keys` changes) when it was last searched.
+/// What an unchanged file held (rename the cache file when `modified_requests` changes) when it was last searched.
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Searched {
     size: u64,
     /// Modification time, nanoseconds since 1970.
     modified: u64,
-    keys: Vec<String>,
+    requests: BTreeMap<String, Modifiers>,
 }
 
 type SearchedFiles = BTreeMap<PathBuf, Searched>;
@@ -268,14 +327,10 @@ fn search_file(path: &Path, known: Option<&Searched>) -> Option<Searched> {
     if let Some(known) = known.filter(|known| (known.size, known.modified) == (size, modified)) {
         return Some(known.clone());
     }
-    let mut keys = HashSet::new();
-    fast_keys(&std::fs::read(path).ok()?, &mut keys);
-    let mut keys: Vec<_> = keys.into_iter().collect();
-    keys.sort();
     Some(Searched {
         size,
         modified,
-        keys,
+        requests: modified_requests(&std::fs::read(path).ok()?),
     })
 }
 
@@ -297,29 +352,53 @@ fn collect_jsonl(dir: &Path, files: &mut Vec<PathBuf>, seen: &mut HashSet<PathBu
     }
 }
 
-fn fast_keys(bytes: &[u8], keys: &mut HashSet<String>) {
-    const SPEED: &[u8] = b"\"speed\":\"fast\"";
-    if memmem::find(bytes, SPEED).is_none() {
-        return;
+fn modified_requests(bytes: &[u8]) -> BTreeMap<String, Modifiers> {
+    let mut found = BTreeMap::new();
+    let marks: [&[u8]; 3] = [
+        b"\"speed\":\"fast\"",
+        b"\"inference_geo\":\"us\"",
+        b"\"web_search_requests\":",
+    ];
+    let marked = |text: &[u8]| {
+        memmem::find(text, marks[0]).is_some()
+            || memmem::find(text, marks[1]).is_some()
+            // Every record names the search count, so only a nonzero one matters.
+            || memmem::find_iter(text, marks[2])
+                .any(|i| text.get(i + marks[2].len()).is_some_and(|b| (b'1'..=b'9').contains(b)))
+    };
+    if !marked(bytes) {
+        return found;
     }
     for line in bytes.split(|byte| *byte == b'\n') {
-        if memmem::find(line, SPEED).is_none() {
+        if !marked(line) {
             continue;
         }
         let Ok(record) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
         let message = &record["message"];
-        if message["usage"]["speed"] != "fast" {
+        let usage = &message["usage"];
+        let modifiers = Modifiers {
+            fast: usage["speed"] == "fast",
+            us_only: usage["inference_geo"] == "us",
+            web_searches: usage["server_tool_use"]["web_search_requests"]
+                .as_u64()
+                .unwrap_or(0)
+                .try_into()
+                .unwrap_or(u32::MAX),
+        };
+        if modifiers == Modifiers::default() {
             continue;
         }
         if let Some(id) = message["id"].as_str() {
-            keys.insert(match record["requestId"].as_str() {
+            let key = match record["requestId"].as_str() {
                 Some(request) => format!("{id}:{request}"),
                 None => format!("message:{id}"),
-            });
+            };
+            found.insert(key, modifiers);
         }
     }
+    found
 }
 
 #[cfg(test)]
@@ -341,23 +420,37 @@ mod tests {
         message
     }
 
-    fn cost(mut message: UnifiedMessage, fast: &[&str]) -> f64 {
-        let fast = fast.iter().map(|key| key.to_string()).collect();
-        apply(std::slice::from_mut(&mut message), &fast);
+    const FAST: Modifiers = Modifiers {
+        fast: true,
+        us_only: false,
+        web_searches: 0,
+    };
+
+    fn cost(mut message: UnifiedMessage, requests: &[(&str, Modifiers)]) -> f64 {
+        let requests = requests
+            .iter()
+            .map(|(key, modifiers)| (key.to_string(), *modifiers))
+            .collect();
+        apply(std::slice::from_mut(&mut message), &requests);
         message.cost
     }
 
+    /// tokscale's cost is 1.0 at Standard and 2.0 for priority and fast.
     fn tier(model: &str, tier: &str, timestamp: i64) -> f64 {
         let mut message = message("codex", model, "openai", timestamp);
         message.service_tier = Some(tier.to_string().into());
+        if matches!(tier, "priority" | "fast") {
+            message.cost = 2.0;
+        }
         cost(message, &[])
     }
 
     #[test]
     fn openai_tiers_follow_the_published_multipliers() {
-        // The priority 2x is already in tokscale's cost.
-        assert_eq!(tier("gpt-5.5", "priority", 0), 1.25);
-        assert_eq!(tier("gpt-6.1-sol", "priority", 0), 1.0);
+        assert_eq!(tier("gpt-5.5", "priority", 0), 2.5);
+        assert_eq!(tier("gpt-6.1-sol", "priority", 0), 2.0);
+        assert_eq!(tier("gpt-6.1-sol", "flex", 0), 0.5);
+        assert_eq!(tier("gpt-6.2-sol", "flex", 0), 1.0);
         assert_eq!(tier("gpt-6.1-sol", "default", 0), 1.0);
         assert_eq!(tier("gpt-6-astra", "ultrafast", 0), 6.0);
         assert_eq!(tier("gpt-6.1-sol", "ultrafast", 0), 6.0);
@@ -382,90 +475,58 @@ mod tests {
                 .timestamp_millis()
         };
         assert_eq!(AUTO_REVIEW_FREE_SINCE, millis("2026-10-06T00:00:00Z"));
-        assert_eq!(DEEPSEEK_PEAK_PRICING_SINCE, millis("2026-08-16T16:00:00Z"));
+        assert_eq!(
+            CLAUDE_CODE_FAST_DISCOUNT_END,
+            millis("2026-02-17T00:00:00-08:00")
+        );
+        assert_eq!(OPUS_4_6_FAST_LONG_END, millis("2026-02-27T00:00:00Z"));
         assert_eq!(
             GPT_6_2_ULTRAFAST_PROMOTION_END,
             millis("2027-03-01T00:00:00-08:00")
         );
     }
 
-    /// The cost after the rules of one million tokens of each kind, priced by tokscale at `rates`.
-    fn deepseek(model: &str, provider: &str, at: &str, rates: [f64; 3]) -> f64 {
-        let timestamp = chrono::DateTime::parse_from_rfc3339(at)
-            .unwrap()
-            .timestamp_millis();
-        let mut message = message("dsh", model, provider, timestamp);
-        message.tokens.input = 1_000_000;
-        message.tokens.cache_read = 1_000_000;
-        message.tokens.output = 1_000_000;
-        message.cost = rates.iter().sum();
-        cost(message, &[])
-    }
-
-    const FLASH_PEAK: [f64; 3] = [0.30, 0.006, 1.20];
-    const FLASH_OFF_PEAK: [f64; 3] = [0.15, 0.003, 0.60];
-
-    fn about(actual: f64, rates: [f64; 3]) -> bool {
-        (actual - rates.iter().sum::<f64>()).abs() < 1e-9
-    }
-
     #[test]
-    fn deepseek_costs_half_outside_peak_hours() {
-        let flash = |at: &str| deepseek("deepseek-flash", "deepseek-account", at, FLASH_PEAK);
-        // Tuesday, November 24, 2026. Peak is 01:00-04:00 and 06:00-10:00 UTC.
-        for peak in ["01:00:00", "03:59:59", "06:00:00", "09:59:59"] {
-            assert!(
-                about(flash(&format!("2026-11-24T{peak}Z")), FLASH_PEAK),
-                "{peak}"
-            );
-        }
-        for off in ["00:59:59", "04:00:00", "05:59:59", "10:00:00", "23:00:00"] {
-            assert!(
-                about(flash(&format!("2026-11-24T{off}Z")), FLASH_OFF_PEAK),
-                "{off}"
-            );
-        }
-        // A Saturday, and the weekdays China has off for Mid-Autumn, National Day and 2027's Spring Festival.
-        for day in ["2026-11-28", "2026-09-25", "2026-10-07", "2027-02-12"] {
-            assert!(
-                about(flash(&format!("{day}T02:00:00Z")), FLASH_OFF_PEAK),
-                "{day}"
-            );
-        }
-        // A Saturday China works to make up for a holiday is still a weekend.
-        assert!(about(flash("2026-10-10T02:00:00Z"), FLASH_OFF_PEAK));
-        // The Thursday after the holiday is an ordinary day again.
-        assert!(about(flash("2026-10-08T02:00:00Z"), FLASH_PEAK));
+    fn dated_prices_replace_tokscales_and_take_the_tier() {
+        // 2026-09-01, inside Sol's promotion: $4 per million input tokens.
+        let mut sol = message("codex", "gpt-5.6-sol", "openai", 1_788_220_800_000);
+        sol.tokens.input = 100_000;
+        sol.cost = 123.0;
+        sol.estimate_status = EstimateStatus::Unpriced;
+        sol.service_tier = Some("fast".to_string().into());
+        apply(std::slice::from_mut(&mut sol), &HashMap::new());
+        assert!((sol.cost - 0.8).abs() < 1e-9);
+        assert_eq!(sol.estimate_status, EstimateStatus::CurrentEstimate);
     }
 
+    /// `apply` divides out the 2x that tokscale charges, and multiplies flex itself. If a newer
+    /// tokscale-core prices tiers differently, this fails and the rules need to change with it.
     #[test]
-    fn deepseek_peak_pricing_starts_when_it_was_announced_to() {
-        let flash = |at: &str| deepseek("deepseek-v4-flash", "deepseek", at, FLASH_PEAK);
-        assert!(about(flash("2026-08-16T15:59:59Z"), FLASH_PEAK));
-        assert!(about(flash("2026-08-16T16:00:00Z"), FLASH_OFF_PEAK));
-    }
-
-    #[test]
-    fn deepseek_costs_move_only_from_a_published_rate() {
-        let at = |time: &str, rates| deepseek("deepseek-flash", "deepseek-official", time, rates);
-        let (off, peak) = ("2026-11-24T12:00:00Z", "2026-11-24T02:00:00Z");
-        // A source that already holds the off-peak rate is not halved again, and is doubled at peak.
-        assert!(about(at(off, FLASH_OFF_PEAK), FLASH_OFF_PEAK));
-        assert!(about(at(peak, FLASH_OFF_PEAK), FLASH_PEAK));
-        // A cost made from some other rate is left alone.
-        assert!(about(at(off, [1.0, 1.0, 1.0]), [1.0, 1.0, 1.0]));
-        let pro = deepseek(
-            "deepseek-v4-pro",
-            "deepseek-account",
-            off,
-            [1.32, 0.044, 3.96],
+    fn tokscale_still_charges_tiers_as_assumed() {
+        let pricing = tokscale_core::pricing::PricingService::new(
+            std::collections::HashMap::from([(
+                "gpt-5.5".to_string(),
+                tokscale_core::pricing::ModelPricing {
+                    input_cost_per_token: Some(1e-6),
+                    ..Default::default()
+                },
+            )]),
+            Default::default(),
         );
-        assert!(about(pro, [0.66, 0.022, 1.98]));
-        // Another host's price of the same model has no peak hours.
-        assert!(about(
-            deepseek("deepseek-v4-pro", "openrouter", off, [1.32, 0.044, 3.96]),
-            [1.32, 0.044, 3.96]
-        ));
+        let tokens = tokscale_core::TokenBreakdown {
+            input: 1_000_000,
+            ..Default::default()
+        };
+        for (tier, expected) in [("priority", 2.0), ("flex", 1.0), ("ultrafast", 1.0)] {
+            let (cost, _) = tokscale_core::calculate_cost_detailed_with_service_tier(
+                &pricing,
+                "gpt-5.5",
+                Some("openai"),
+                &tokens,
+                Some(tier),
+            );
+            assert!((cost - expected).abs() < 1e-9, "{tier}: {cost}");
+        }
     }
 
     #[test]
@@ -475,8 +536,20 @@ mod tests {
         assert_eq!(cost(at(AUTO_REVIEW_FREE_SINCE - 1), &[]), 1.0);
         let mut unpriced = at(AUTO_REVIEW_FREE_SINCE);
         unpriced.estimate_status = EstimateStatus::Unpriced;
-        apply(std::slice::from_mut(&mut unpriced), &HashSet::new());
+        apply(std::slice::from_mut(&mut unpriced), &HashMap::new());
         assert_eq!(unpriced.estimate_status, EstimateStatus::CurrentEstimate);
+    }
+
+    #[test]
+    fn a_custom_price_stands_over_the_dated_one() {
+        let custom = CustomPricing::load_from_str(
+            r#"{"models":{"claude-sonnet-5-5":{"input_cost_per_million_tokens":9}}}"#,
+            Path::new("custom-pricing.json"),
+        );
+        let mut rows = [keyed("claude-sonnet-5-5", 0)];
+        rows[0].tokens.input = 1_000_000;
+        apply_over(&mut rows, &HashMap::new(), &custom);
+        assert_eq!(rows[0].cost, 1.0);
     }
 
     #[test]
@@ -490,28 +563,61 @@ mod tests {
         let mut keyed = message("claude", "claude-opus-4-7", "anthropic", 0);
         keyed.dedup_key = Some("msg:req".into());
         apply_with_logs(std::slice::from_mut(&mut keyed), || {
-            HashSet::from(["msg:req".to_string()])
+            HashMap::from([("msg:req".to_string(), FAST)])
         });
         assert_eq!(keyed.cost, 6.0);
     }
 
+    fn keyed(model: &str, timestamp: i64) -> UnifiedMessage {
+        let mut message = message("claude", model, "anthropic", timestamp);
+        message.dedup_key = Some("msg:req".into());
+        message
+    }
+
     #[test]
     fn claude_fast_requests_cost_the_fast_rate() {
-        let with_key = |model: &str| {
-            let mut message = message("claude", model, "anthropic", 0);
-            message.dedup_key = Some("msg:req".into());
-            message
-        };
-        assert_eq!(cost(with_key("claude-opus-5-6"), &["msg:req"]), 2.0);
-        assert_eq!(cost(with_key("claude-opus-5-5"), &["msg:req"]), 2.0);
-        assert_eq!(cost(with_key("claude-opus-4-7"), &["msg:req"]), 6.0);
-        assert_eq!(cost(with_key("claude-opus-5-5"), &["other:req"]), 1.0);
-        let mut unknown = with_key("claude-sonnet-5-5");
+        let fast = [("msg:req", FAST)];
+        assert_eq!(cost(keyed("claude-opus-5-6", 0), &fast), 2.0);
+        assert_eq!(cost(keyed("claude-opus-5-5", 0), &fast), 2.0);
+        assert_eq!(cost(keyed("claude-opus-4-7", 0), &fast), 6.0);
+        assert_eq!(
+            cost(keyed("claude-opus-5-5", 0), &[("other:req", FAST)]),
+            1.0
+        );
+        let mut unknown = keyed("claude-opus-4-5", 0);
         apply(
             std::slice::from_mut(&mut unknown),
-            &HashSet::from(["msg:req".to_string()]),
+            &HashMap::from([("msg:req".to_string(), FAST)]),
         );
         assert_eq!(unknown.estimate_status, EstimateStatus::Unpriced);
+    }
+
+    #[test]
+    fn opus_4_6_fast_mode_had_launch_terms() {
+        // 300K input tokens: $1.50 at the short rate.
+        let at = |timestamp| {
+            let mut message = keyed("claude-opus-4-6", timestamp);
+            message.tokens.input = 300_000;
+            cost(message, &[("msg:req", FAST)])
+        };
+        let about = |actual: f64, expected: f64| (actual - expected).abs() < 1e-9;
+        assert!(about(
+            at(CLAUDE_CODE_FAST_DISCOUNT_END - 1),
+            3.0 * 6.0 * 0.5
+        ));
+        assert!(about(at(CLAUDE_CODE_FAST_DISCOUNT_END), 3.0 * 6.0));
+        assert!(about(at(OPUS_4_6_FAST_LONG_END), 1.5 * 6.0));
+    }
+
+    #[test]
+    fn us_only_inference_and_web_searches_cost_extra() {
+        let modifiers = Modifiers {
+            fast: false,
+            us_only: true,
+            web_searches: 3,
+        };
+        let actual = cost(keyed("claude-opus-5-5", 0), &[("msg:req", modifiers)]);
+        assert!((actual - 1.13).abs() < 1e-9);
     }
 
     #[test]
@@ -527,19 +633,27 @@ mod tests {
     }
 
     #[test]
-    fn fast_keys_need_the_speed_of_the_usage_itself() {
-        let mut keys = HashSet::new();
-        fast_keys(
+    fn modifiers_are_read_from_the_usage_itself() {
+        let found = modified_requests(
             br#"{"requestId":"r1","message":{"id":"m1","usage":{"speed":"fast"}}}
-{"requestId":"r2","message":{"id":"m2","usage":{"speed":"standard"}}}
+{"requestId":"r2","message":{"id":"m2","usage":{"speed":"standard","server_tool_use":{"web_search_requests":0}}}}
 {"requestId":"r3","message":{"id":"m3","usage":{},"note":{"speed":"fast"}}}
-{"message":{"id":"m4","usage":{"speed":"fast"}}}
+{"message":{"id":"m4","usage":{"inference_geo":"us","server_tool_use":{"web_search_requests":2}}}}
 broken "speed":"fast""#,
-            &mut keys,
         );
         assert_eq!(
-            keys,
-            HashSet::from(["m1:r1".to_string(), "message:m4".to_string()])
+            found,
+            BTreeMap::from([
+                ("m1:r1".to_string(), FAST),
+                (
+                    "message:m4".to_string(),
+                    Modifiers {
+                        fast: false,
+                        us_only: true,
+                        web_searches: 2
+                    }
+                ),
+            ])
         );
     }
 
@@ -555,18 +669,21 @@ broken "speed":"fast""#,
         let files = [log.clone(), folder.join("missing.jsonl")];
         let first = search(&files, &SearchedFiles::new());
         assert_eq!(first.len(), 1);
-        assert_eq!(first[&log].keys, ["m1:r"]);
+        assert!(first[&log].requests.keys().eq(["m1:r"]));
 
         let path = folder.join("cache").join("known.json");
         save(&path, &first).unwrap();
         let mut known: SearchedFiles =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(known == first);
-        known.get_mut(&log).unwrap().keys = vec!["kept".into()];
-        assert_eq!(search(&files, &known)[&log].keys, ["kept"]);
+        known.get_mut(&log).unwrap().requests = BTreeMap::from([("kept".into(), FAST)]);
+        assert!(search(&files, &known)[&log].requests.keys().eq(["kept"]));
 
         std::fs::write(&log, line("m1") + &line("m2")).unwrap();
-        assert_eq!(search(&files, &known)[&log].keys, ["m1:r", "m2:r"]);
+        assert!(search(&files, &known)[&log]
+            .requests
+            .keys()
+            .eq(["m1:r", "m2:r"]));
         assert!(search(&[], &known).is_empty());
         std::fs::remove_dir_all(&folder).unwrap();
     }
