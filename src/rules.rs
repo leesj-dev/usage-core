@@ -111,8 +111,8 @@ fn openai_factor(model: &str, tier: &str, timestamp: i64) -> f64 {
 
 fn claude_fast_factor(model: &str) -> Option<f64> {
     match model {
-        "claude-fable-5-2" | "claude-mythos-5-2" | "claude-opus-5-5" | "claude-opus-5"
-        | "claude-opus-4-8" => Some(2.0),
+        "claude-fable-5-2" | "claude-mythos-5-2" | "claude-opus-5-6" | "claude-opus-5-5"
+        | "claude-opus-5" | "claude-opus-4-8" => Some(2.0),
         "claude-opus-4-7" | "claude-opus-4-6" => Some(6.0),
         _ => None,
     }
@@ -502,6 +502,7 @@ mod tests {
             message.dedup_key = Some("msg:req".into());
             message
         };
+        assert_eq!(cost(with_key("claude-opus-5-6"), &["msg:req"]), 2.0);
         assert_eq!(cost(with_key("claude-opus-5-5"), &["msg:req"]), 2.0);
         assert_eq!(cost(with_key("claude-opus-4-7"), &["msg:req"]), 6.0);
         assert_eq!(cost(with_key("claude-opus-5-5"), &["other:req"]), 1.0);
