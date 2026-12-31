@@ -1,0 +1,22 @@
+[package]
+name = "usage-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+description = "Usage collection and pricing shared by Chronicles, CrossBar and Agents Rewind"
+
+[dependencies]
+# tokscale v4.30.0. To update it, change this revision and TOKSCALE_CORE in src/report.rs.
+tokscale-core = { git = "https://github.com/junhoyeo/tokscale", rev = "92d6b954e64298d262f74eb14669dcaa31981f7b" }
+chrono = "0.4"
+chrono-tz = "0.10"
+clap = { version = "4", features = ["derive"] }
+dirs = "5"
+memchr = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread"] }
