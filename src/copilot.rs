@@ -27,15 +27,15 @@ pub async fn scan(
     exclude: Option<&str>,
     engine: &'static str,
 ) -> Result<Report, String> {
-    let report = report::scan(options, engine).await?;
     let client = ClientId::Copilot.as_str();
     let contains_copilot = |list: &str| list.split(',').any(|id| id.trim() == client);
     if !options.clients.as_deref().is_none_or(contains_copilot)
         || exclude.is_some_and(contains_copilot)
     {
-        return Ok(report);
+        return report::scan(options, engine).await;
     }
 
+    let report = report::scan_unmerged(options, engine).await?;
     let home = tokscale_core::get_home_dir_string(&home)?;
     let (mut report, mut recovered) = tokio::task::spawn_blocking(move || {
         let recovered = recover(&report, Path::new(&home));

@@ -20,6 +20,7 @@ pub struct Client {
     pub(crate) name: &'static str,
 }
 
+#[cfg_attr(test, derive(Default))]
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Message {
@@ -137,6 +138,16 @@ fn cost_of(message: &tokscale_core::UnifiedMessage) -> (Option<f64>, &'static st
 
 /// `engine` is the calling app's version.
 pub async fn scan(options: &Options, engine: &'static str) -> Result<Report, String> {
+    let mut report = scan_unmerged(options, engine).await?;
+    project::merge_worktrees(&mut report.messages);
+    Ok(report)
+}
+
+/// Callers adding more sources must defer name-based merging until all candidates are known.
+pub(crate) async fn scan_unmerged(
+    options: &Options,
+    engine: &'static str,
+) -> Result<Report, String> {
     if options.offline {
         tokscale_core::network::go_offline();
     }
@@ -184,7 +195,7 @@ pub async fn scan(options: &Options, engine: &'static str) -> Result<Report, Str
         });
     }
     let mut projects = Projects::new(options.home.as_deref().map(Path::new));
-    let mut messages: Vec<_> = parsed
+    let messages: Vec<_> = parsed
         .into_iter()
         .map(|m| {
             let project = projects.of(&m);
@@ -213,7 +224,6 @@ pub async fn scan(options: &Options, engine: &'static str) -> Result<Report, Str
             }
         })
         .collect();
-    project::merge_worktrees(&mut messages);
     Ok(Report {
         engine,
         tokscale_core: TOKSCALE_CORE,

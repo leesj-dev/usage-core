@@ -237,6 +237,27 @@ mod tests {
     }
 
     #[test]
+    fn worktree_names_must_be_unique_across_sources() {
+        let message = |project: &str| Message {
+            project: Some(project.to_owned()),
+            ..Message::default()
+        };
+        let mut messages = [
+            message("~/.codex/worktrees/123/app"),
+            message("~/one/app"),
+            message("~/two/app"),
+            message("~/.codex/worktrees/456/other"),
+            message("~/one/other"),
+        ];
+        merge_worktrees(&mut messages);
+        assert_eq!(
+            messages[0].project.as_deref(),
+            Some("~/.codex/worktrees/123/app")
+        );
+        assert_eq!(messages[3].project.as_deref(), Some("~/one/other"));
+    }
+
+    #[test]
     fn file_uris_are_decoded() {
         let path = |uri| file_uri_path(uri);
         assert_eq!(path("file:///a%20b/%EA%B0%80").as_deref(), Some("/a b/가"));
