@@ -194,6 +194,9 @@ pub struct Event {
     /// Session id as the source names it; never part of an export.
     #[serde(skip)]
     pub session: String,
+    /// Project the message was sent from; an app that exports it adds it itself.
+    #[serde(skip)]
+    pub project: Option<String>,
 }
 
 fn serialize_instant<S: serde::Serializer>(
@@ -225,6 +228,7 @@ impl Events {
             existing.metrics.merge_max(event.metrics);
             existing.timestamp = existing.timestamp.or(event.timestamp);
             existing.remote |= event.remote;
+            existing.project = existing.project.take().or(event.project);
         } else {
             self.indices.insert(event.id.clone(), self.ordered.len());
             self.ordered.push(event);
@@ -323,6 +327,7 @@ fn message_event(message: Message, zone: Tz, seen: &mut HashMap<String, u64>) ->
         },
         remote: false,
         session: message.session,
+        project: message.project,
     })
 }
 
@@ -367,6 +372,7 @@ fn local_event(message: &Value, zone: Tz, seen: &mut HashMap<String, u64>) -> Op
         metrics: Metrics::from_record(message, true)?,
         remote: false,
         session: message["session"].as_str().unwrap_or("").to_owned(),
+        project: message["project"].as_str().map(str::to_owned),
     })
 }
 
@@ -392,6 +398,7 @@ mod tests {
             messages: 1,
             cost,
             cost_source: "estimated",
+            project: dedup.map(|_| "~/app".into()),
         };
         let messages = || {
             vec![
@@ -419,7 +426,7 @@ mod tests {
             scan.events
                 .ordered
                 .iter()
-                .map(|e| e.session.clone())
+                .map(|e| (e.session.clone(), e.project.clone()))
                 .collect()
         };
         assert_eq!(sessions(&typed), sessions(&parsed));

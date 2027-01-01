@@ -1,6 +1,9 @@
 //! Recover VS Code chat requests missing from the pinned tokscale parser.
 
-use crate::report::{self, Message, Report};
+use crate::{
+    project::{self, Projects},
+    report::{self, Message, Report},
+};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -75,6 +78,7 @@ pub async fn scan(
         }
     }
     report.messages.append(&mut recovered);
+    project::merge_worktrees(&mut report.messages);
     Ok(report)
 }
 
@@ -116,19 +120,34 @@ fn recover(report: &Report, home: &Path) -> Vec<Message> {
         .map(|message| (message.session.as_str(), message.timestamp))
         .collect();
     let mut recovered = Vec::new();
+    let mut projects = Projects::new(Some(home));
     let files = session_files(home);
     let cache = tokscale_core::paths::get_cache_dir().join(CACHE_FILE);
     for (path, requests) in files.iter().zip(cached_requests(&files, &cache)) {
         let Some(session) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
+        let first = recovered.len();
         recovered.extend(
             requests
                 .iter()
                 .filter_map(|request| recover_request(request, session, &existing, &mut seen)),
         );
+        if recovered.len() > first {
+            let project = workspace_folder(path).and_then(|folder| projects.named(&folder, None));
+            for message in &mut recovered[first..] {
+                message.project.clone_from(&project);
+            }
+        }
     }
     recovered
+}
+
+/// The folder open in the window of a session file, which `workspace.json` names two levels up.
+fn workspace_folder(session: &Path) -> Option<String> {
+    let file = session.parent()?.parent()?.join("workspace.json");
+    let workspace: Value = serde_json::from_slice(&fs::read(file).ok()?).ok()?;
+    project::file_uri_path(workspace["folder"].as_str()?)
 }
 
 fn entries(path: &Path) -> impl Iterator<Item = PathBuf> {
@@ -638,6 +657,7 @@ fn recover_request(
         messages: 1,
         cost: None,
         cost_source: "unpriced",
+        project: None,
     })
 }
 

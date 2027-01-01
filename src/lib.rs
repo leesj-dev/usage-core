@@ -3,6 +3,7 @@
 pub mod copilot;
 pub mod events;
 mod prices;
+mod project;
 pub mod report;
 pub mod rules;
 

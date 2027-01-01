@@ -1,6 +1,9 @@
 //! Reads and prices local history with tokscale-core.
 
-use crate::rules;
+use crate::{
+    project::{self, Projects},
+    rules,
+};
 use serde::Serialize;
 use std::{path::Path, sync::Arc};
 use tokscale_core::pricing::PricingService;
@@ -38,6 +41,9 @@ pub(crate) struct Message {
     /// USD; null when the message could not be priced.
     pub(crate) cost: Option<f64>,
     pub(crate) cost_source: &'static str,
+    /// Repository or folder the message was sent from, when the source records one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) project: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -177,9 +183,11 @@ pub async fn scan(options: &Options, engine: &'static str) -> Result<Report, Str
                 && (options.include_cursor_cache || m.client != "cursor")
         });
     }
-    let messages = parsed
+    let mut projects = Projects::new(options.home.as_deref().map(Path::new));
+    let mut messages: Vec<_> = parsed
         .into_iter()
         .map(|m| {
+            let project = projects.of(&m);
             let (cost, cost_source) = if m.model_attribution_conflicted {
                 (None, "unpriced")
             } else {
@@ -201,9 +209,11 @@ pub async fn scan(options: &Options, engine: &'static str) -> Result<Report, Str
                 messages: m.message_count,
                 cost,
                 cost_source,
+                project,
             }
         })
         .collect();
+    project::merge_worktrees(&mut messages);
     Ok(Report {
         engine,
         tokscale_core: TOKSCALE_CORE,
