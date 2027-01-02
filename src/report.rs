@@ -1,9 +1,8 @@
 //! Reads and prices local history with tokscale-core.
 
-use crate::{
-    project::{self, Projects},
-    rules,
-};
+#[cfg(feature = "projects")]
+use crate::project::{self, Projects};
+use crate::rules;
 use serde::Serialize;
 use std::{path::Path, sync::Arc};
 use tokscale_core::pricing::PricingService;
@@ -42,6 +41,7 @@ pub(crate) struct Message {
     /// USD; null when the message could not be priced.
     pub(crate) cost: Option<f64>,
     pub(crate) cost_source: &'static str,
+    #[cfg(feature = "projects")]
     /// Repository or folder the message was sent from, when the source records one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) project: Option<String>,
@@ -60,6 +60,10 @@ pub struct Report {
 pub struct Options {
     #[arg(long)]
     pub offline: bool,
+    #[cfg(feature = "projects")]
+    /// Inspect project directories for Git roots instead of using only recorded paths.
+    #[arg(long)]
+    pub detect_git: bool,
     #[arg(long)]
     pub clients: Option<String>,
     #[arg(long)]
@@ -138,7 +142,10 @@ fn cost_of(message: &tokscale_core::UnifiedMessage) -> (Option<f64>, &'static st
 
 /// `engine` is the calling app's version.
 pub async fn scan(options: &Options, engine: &'static str) -> Result<Report, String> {
-    let mut report = scan_unmerged(options, engine).await?;
+    let report = scan_unmerged(options, engine).await?;
+    #[cfg(feature = "projects")]
+    let mut report = report;
+    #[cfg(feature = "projects")]
     project::merge_worktrees(&mut report.messages);
     Ok(report)
 }
@@ -154,6 +161,8 @@ pub(crate) async fn scan_unmerged(
     let all = options.available_clients();
     let selected = selected_clients(options, &all);
     let mut parsed = Vec::new();
+    #[cfg(feature = "projects")]
+    let mut folders = std::collections::HashMap::new();
     if !selected.is_empty() {
         let runtime = tokio::runtime::Handle::current();
         let scans: Vec<_> = groups(selected)
@@ -187,18 +196,28 @@ pub(crate) async fn scan_unmerged(
             parsed.extend(scan.await.map_err(|error| error.to_string())??);
         }
         let home = options.home.as_deref().map(Path::new);
+        #[cfg(not(feature = "projects"))]
         rules::apply_with_logs(&mut parsed, || rules::claude_requests(home));
+        #[cfg(feature = "projects")]
+        rules::apply_with_logs(&mut parsed, || rules::claude_logs(home, &mut folders));
         // Synthetic may discover clients implicitly.
         parsed.retain(|m| {
             !(options.without_copilot && m.client == ClientId::Copilot.as_str())
                 && (options.include_cursor_cache || m.client != "cursor")
         });
     }
-    let mut projects = Projects::new(options.home.as_deref().map(Path::new));
+    #[cfg(feature = "projects")]
+    let mut projects = Projects::new(options.home.as_deref().map(Path::new), options.detect_git);
     let messages: Vec<_> = parsed
         .into_iter()
         .map(|m| {
-            let project = projects.of(&m);
+            #[cfg(feature = "projects")]
+            let project = match &*m.client {
+                "claude" if folders.contains_key(m.session_id.as_str()) => {
+                    projects.named(&folders[m.session_id.as_str()], None)
+                }
+                _ => projects.of(&m),
+            };
             let (cost, cost_source) = if m.model_attribution_conflicted {
                 (None, "unpriced")
             } else {
@@ -220,6 +239,7 @@ pub(crate) async fn scan_unmerged(
                 messages: m.message_count,
                 cost,
                 cost_source,
+                #[cfg(feature = "projects")]
                 project,
             }
         })

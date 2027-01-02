@@ -1,9 +1,8 @@
 //! Recover VS Code chat requests missing from the pinned tokscale parser.
 
-use crate::{
-    project::{self, Projects},
-    report::{self, Message, Report},
-};
+#[cfg(feature = "projects")]
+use crate::project::{self, Projects};
+use crate::report::{self, Message, Report};
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -37,8 +36,15 @@ pub async fn scan(
 
     let report = report::scan_unmerged(options, engine).await?;
     let home = tokscale_core::get_home_dir_string(&home)?;
+    #[cfg(feature = "projects")]
+    let detect_git = options.detect_git;
     let (mut report, mut recovered) = tokio::task::spawn_blocking(move || {
-        let recovered = recover(&report, Path::new(&home));
+        let recovered = recover(
+            &report,
+            Path::new(&home),
+            #[cfg(feature = "projects")]
+            detect_git,
+        );
         (report, recovered)
     })
     .await
@@ -78,6 +84,7 @@ pub async fn scan(
         }
     }
     report.messages.append(&mut recovered);
+    #[cfg(feature = "projects")]
     project::merge_worktrees(&mut report.messages);
     Ok(report)
 }
@@ -104,7 +111,11 @@ async fn load_pricing() -> Option<std::sync::Arc<PricingService>> {
         .or_else(|| PricingService::load_cached_any_age().map(std::sync::Arc::new))
 }
 
-fn recover(report: &Report, home: &Path) -> Vec<Message> {
+fn recover(
+    report: &Report,
+    home: &Path,
+    #[cfg(feature = "projects")] detect_git: bool,
+) -> Vec<Message> {
     let client = ClientId::Copilot.as_str();
     let mut seen: HashSet<_> = report
         .messages
@@ -120,19 +131,22 @@ fn recover(report: &Report, home: &Path) -> Vec<Message> {
         .map(|message| (message.session.as_str(), message.timestamp))
         .collect();
     let mut recovered = Vec::new();
-    let mut projects = Projects::new(Some(home));
+    #[cfg(feature = "projects")]
+    let mut projects = Projects::new(Some(home), detect_git);
     let files = session_files(home);
     let cache = tokscale_core::paths::get_cache_dir().join(CACHE_FILE);
     for (path, requests) in files.iter().zip(cached_requests(&files, &cache)) {
         let Some(session) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
+        #[cfg(feature = "projects")]
         let first = recovered.len();
         recovered.extend(
             requests
                 .iter()
                 .filter_map(|request| recover_request(request, session, &existing, &mut seen)),
         );
+        #[cfg(feature = "projects")]
         if recovered.len() > first {
             let project = workspace_folder(path).and_then(|folder| projects.named(&folder, None));
             for message in &mut recovered[first..] {
@@ -143,6 +157,7 @@ fn recover(report: &Report, home: &Path) -> Vec<Message> {
     recovered
 }
 
+#[cfg(feature = "projects")]
 /// The folder open in the window of a session file, which `workspace.json` names two levels up.
 fn workspace_folder(session: &Path) -> Option<String> {
     let file = session.parent()?.parent()?.join("workspace.json");
@@ -657,6 +672,7 @@ fn recover_request(
         messages: 1,
         cost: None,
         cost_source: "unpriced",
+        #[cfg(feature = "projects")]
         project: None,
     })
 }

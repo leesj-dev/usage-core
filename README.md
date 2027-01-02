@@ -6,6 +6,13 @@ Usage collection and pricing shared by Chronicles, CrossBar and Agents Rewind, b
 Apps depend on this crate only and reach tokscale-core through `usage_core::tokscale_core`, so the
 revision is pinned in one place.
 
+## Project attribution
+
+Chronicles enables the `projects` Cargo feature to group recorded paths, cache Claude working
+directories separately and expose `--detect-git` for optional repository lookup. Leave it off
+in CrossBar and Agents Rewind to skip attribution and keep the original pricing cache and CLI.
+Run both `cargo test --locked` and `cargo test --locked --features projects`.
+
 ## Updating tokscale-core
 
 1. Change `rev` in `Cargo.toml` and `TOKSCALE_CORE` in `src/report.rs`.

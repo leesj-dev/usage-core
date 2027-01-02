@@ -25,18 +25,24 @@ const CODEX_WORKTREES: &str = "~/.codex/worktrees/";
 /// Resolves folders to projects, reading the filesystem once per folder.
 pub(crate) struct Projects {
     home: PathBuf,
-    labeler: WorkspaceLabeler,
+    labeler: Option<WorkspaceLabeler>,
     known: HashMap<String, Option<String>>,
 }
 
 impl Projects {
-    pub(crate) fn new(home: Option<&Path>) -> Self {
+    pub(crate) fn new(home: Option<&Path>, detect_git: bool) -> Self {
         let home = home.map(Path::to_path_buf).or_else(dirs::home_dir);
         Self {
             home: home
-                .map(|home| home.canonicalize().unwrap_or(home))
+                .map(|home| {
+                    if detect_git {
+                        home.canonicalize().unwrap_or(home)
+                    } else {
+                        home
+                    }
+                })
                 .unwrap_or_default(),
-            labeler: WorkspaceLabeler::default(),
+            labeler: detect_git.then(WorkspaceLabeler::default),
             known: HashMap::new(),
         }
     }
@@ -59,9 +65,24 @@ impl Projects {
     }
 
     fn resolve(&mut self, key: &str, label: Option<&str>) -> Option<String> {
-        let root = self.labeler.repo_root(key);
+        // Even WorkspaceLabeler::path can walk the filesystem to decode Claude slugs.
+        let Some(labeler) = self.labeler.as_mut() else {
+            let path = Path::new(key);
+            if !path.is_absolute() {
+                let name = label.unwrap_or(key).trim();
+                return (!name.is_empty()).then(|| name.to_owned());
+            }
+            let root = tokscale_core::sessions::workspace_repo_root(key);
+            let recorded = root.as_deref().unwrap_or(key);
+            let recorded = recorded
+                .split_once("/.worktrees/")
+                .filter(|(parent, child)| !parent.is_empty() && !child.is_empty())
+                .map_or(recorded, |(parent, _)| parent);
+            return self.recorded(Path::new(recorded));
+        };
+        let root = labeler.repo_root(key);
         let path = root
-            .or_else(|| self.labeler.path(key))
+            .or_else(|| labeler.path(key))
             .filter(|path| Path::new(path).is_absolute())
             .or_else(|| self.gone(key));
         let Some(path) = path else {
@@ -73,7 +94,11 @@ impl Projects {
         let path = Path::new(&path)
             .canonicalize()
             .unwrap_or_else(|_| path.into());
-        let project = self.short(self.repository(&path).unwrap_or(&path));
+        self.recorded(self.repository(&path).unwrap_or(&path))
+    }
+
+    fn recorded(&self, path: &Path) -> Option<String> {
+        let project = self.short(path);
         let scratch = SCRATCH.iter().any(|folder| project.starts_with(folder));
         (!scratch).then_some(project)
     }
@@ -174,6 +199,28 @@ mod tests {
     }
 
     #[test]
+    fn recorded_paths_ignore_git_boundaries() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        std::fs::create_dir_all(home.join("repo/.git")).unwrap();
+        std::fs::create_dir_all(home.join("repo/frontend")).unwrap();
+        let mut projects = Projects::new(Some(home), false);
+        for (path, expected) in [
+            ("repo/frontend", Some("~/repo/frontend")),
+            ("repo/.worktrees/dev/src", Some("~/repo")),
+            ("repo/.claude/worktrees/dev", Some("~/repo")),
+            ("Documents/Codex/2026-01-01/chat", None),
+        ] {
+            assert_eq!(
+                projects
+                    .named(home.join(path).to_str().unwrap(), None)
+                    .as_deref(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn folders_of_one_repository_are_one_project() {
         let temporary = tempfile::tempdir().unwrap();
         let home = temporary.path().canonicalize().unwrap();
@@ -191,7 +238,7 @@ mod tests {
         std::fs::write(beside.join(".git"), pointer).unwrap();
         std::fs::create_dir_all(home.join(".git")).unwrap();
 
-        let mut projects = Projects::new(Some(&home));
+        let mut projects = Projects::new(Some(&home), true);
         let mut of = |path: &Path| projects.of(&message(path.to_str(), None));
         for folder in [
             repo.clone(),
@@ -230,7 +277,7 @@ mod tests {
 
     #[test]
     fn a_workspace_without_a_path_keeps_its_name() {
-        let mut projects = Projects::new(Some(Path::new("/Users/some.one")));
+        let mut projects = Projects::new(Some(Path::new("/Users/some.one")), true);
         let mut of = |key, label| projects.of(&message(key, label));
         assert_eq!(of(None, Some("unused")), None);
         assert_eq!(of(Some("id-1"), Some("Notes")).as_deref(), Some("Notes"));

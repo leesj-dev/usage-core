@@ -7,6 +7,9 @@ license = "MIT"
 publish = false
 description = "Usage collection and pricing shared by Chronicles, CrossBar and Agents Rewind"
 
+[features]
+projects = []
+
 [dependencies]
 # tokscale v4.30.0. To update it, change this revision and TOKSCALE_CORE in src/report.rs.
 tokscale-core = { git = "https://github.com/junhoyeo/tokscale", rev = "92d6b954e64298d262f74eb14669dcaa31981f7b" }

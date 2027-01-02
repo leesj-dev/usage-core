@@ -241,6 +241,19 @@ fn apply_to(message: &mut UnifiedMessage, modifiers: Modifiers, custom: &CustomP
 /// The modified requests in Claude Code's logs, by `message id:request id`. tokscale reads none of these
 /// fields, so this looks for them. A file is searched again only when it changed.
 pub fn claude_requests(home: Option<&Path>) -> HashMap<String, Modifiers> {
+    claude_logs(
+        home,
+        #[cfg(feature = "projects")]
+        &mut HashMap::new(),
+    )
+}
+
+/// Reuse the session logs already read for pricing. The parser supplies only the
+/// encoded directory name, where a dash can be a separator or a literal dash.
+pub(crate) fn claude_logs(
+    home: Option<&Path>,
+    #[cfg(feature = "projects")] folders: &mut HashMap<String, String>,
+) -> HashMap<String, Modifiers> {
     // As in tokscale, naming a home ignores the environment.
     let config = match home {
         Some(home) => Some(home.join(".claude")),
@@ -254,7 +267,11 @@ pub fn claude_requests(home: Option<&Path>) -> HashMap<String, Modifiers> {
     };
     let mut files = Vec::new();
     collect_jsonl(&root, &mut files, &mut HashSet::new());
-    let path = tokscale_core::paths::get_cache_dir().join("claude-request-modifiers.json");
+    #[cfg(not(feature = "projects"))]
+    let cache = "claude-request-modifiers.json";
+    #[cfg(feature = "projects")]
+    let cache = "claude-request-modifiers-v2.json";
+    let path = tokscale_core::paths::get_cache_dir().join(cache);
     let known = std::fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -263,6 +280,14 @@ pub fn claude_requests(home: Option<&Path>) -> HashMap<String, Modifiers> {
     if found != known {
         // Without the cache the next call only searches again.
         let _ = save(&path, &found);
+    }
+    #[cfg(feature = "projects")]
+    for (path, file) in &found {
+        if let (Some(cwd), Some(session)) = (&file.cwd, path.file_stem().and_then(|s| s.to_str())) {
+            if path.parent().and_then(Path::parent) == Some(root.as_path()) {
+                folders.insert(session.to_owned(), cwd.clone());
+            }
+        }
     }
     found.into_values().flat_map(|file| file.requests).collect()
 }
@@ -273,6 +298,8 @@ struct Searched {
     size: u64,
     /// Modification time, nanoseconds since 1970.
     modified: u64,
+    #[cfg(feature = "projects")]
+    cwd: Option<String>,
     requests: BTreeMap<String, Modifiers>,
 }
 
@@ -327,10 +354,28 @@ fn search_file(path: &Path, known: Option<&Searched>) -> Option<Searched> {
     if let Some(known) = known.filter(|known| (known.size, known.modified) == (size, modified)) {
         return Some(known.clone());
     }
+    let bytes = std::fs::read(path).ok()?;
+    #[cfg(feature = "projects")]
+    #[derive(Deserialize)]
+    struct Location {
+        cwd: String,
+    }
+    #[cfg(feature = "projects")]
+    let cwd = bytes
+        .split(|&b| b == b'\n')
+        .filter(|line| memmem::find(line, b"\"cwd\"").is_some())
+        .find_map(|line| {
+            serde_json::from_slice::<Location>(line)
+                .ok()
+                .map(|m| m.cwd)
+                .filter(|cwd| Path::new(cwd).is_absolute())
+        });
     Some(Searched {
+        #[cfg(feature = "projects")]
+        cwd,
         size,
         modified,
-        requests: modified_requests(&std::fs::read(path).ok()?),
+        requests: modified_requests(&bytes),
     })
 }
 

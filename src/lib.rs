@@ -3,6 +3,7 @@
 pub mod copilot;
 pub mod events;
 mod prices;
+#[cfg(feature = "projects")]
 mod project;
 pub mod report;
 pub mod rules;
